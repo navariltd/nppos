@@ -106,17 +106,19 @@ def login(email=None, password=None):
 
 
 @frappe.whitelist()
-def sync_pull(cursors=None):
+def sync_pull(cursors=None, client=None):
     """Delta-pull the authenticated agent's slice (vouchers, stock, profiles).
 
     Args:
         cursors: dict of collection → last-sync timestamp (optional).
+        client: "mobile" for the React Native app — skips the full voucher
+            document the nppos web POS needs but the mobile app never reads.
 
     Returns:
         dict: assignments, vouchers, hampers, agent_stock, pos_profiles, cursors.
     """
     cursors = parse(cursors)
-    return build_pull_payload(cursors)
+    return build_pull_payload(cursors, include_doc=client != "mobile")
 
 
 @frappe.whitelist()

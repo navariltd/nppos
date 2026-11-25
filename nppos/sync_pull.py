@@ -7,10 +7,24 @@ warehouses. Idempotent — the device upserts what it receives.
 """
 
 import frappe
-from frappe.utils import get_datetime, now
+import json
+
+from frappe.utils import add_days, get_datetime, getdate, now, nowdate
 
 from .sync_settings import max_uses_for, pos_settings
-from .sync_utils import COLLECTIONS, agent_pos_profiles, employee_for
+from .sync_utils import COLLECTIONS, WAREHOUSES_CURSOR, agent_pos_profiles, employee_for
+
+# Ledger kinds that are device transactions (rows in the app's activity list).
+# Session open/close are tracked in the ledger too, but the device keeps those
+# in its own sessions table.
+TRANSACTION_KINDS = ["cash_payment", "goods_issue", "stock_return", "stock_damaged"]
+LEDGER_TO_DEVICE_STATUS = {
+    "Pending": "pending",
+    "Posted": "synced",
+    "Force Posted": "synced",
+    "Needs Review": "needs_review",
+    "Rejected": "rejected",
+}
 
 
 def _voucher_status(v, is_goods, agg, max_uses):
@@ -202,7 +216,7 @@ def _redeemed_totals(voucher_names, warehouses):
     return redeemed
 
 
-def _vouchers(voucher_names, warehouses, redeemed, project_to_ada, settings):
+def _vouchers(voucher_names, warehouses, redeemed, project_to_ada, settings, include_doc=True):
     """Serialize the vouchers being returned, folding entitlement state inline."""
     voucher_rows = (
         frappe.get_all(
@@ -248,7 +262,11 @@ def _vouchers(voucher_names, warehouses, redeemed, project_to_ada, settings):
         # Full doc so the offline-first web app can reconstruct every field
         # (company, cost_center, paid_from/to, bank_account, etc.) needed to
         # create a redemption locally.
-        full_doc = frappe.get_doc("Entitlement Voucher", v.name).as_dict()
+        # (Skipped for the mobile app, which never reads it — it is the bulk of
+        # the payload and a get_doc per voucher.)
+        full_doc = (
+            frappe.get_doc("Entitlement Voucher", v.name).as_dict() if include_doc else None
+        )
         vouchers.append(
             {
                 "id": v.name,
@@ -272,9 +290,10 @@ def _vouchers(voucher_names, warehouses, redeemed, project_to_ada, settings):
                 "warehouse": v.warehouse or "",
                 "assignment_id": project_to_ada.get(v.project),
                 "image": v.image or None,
-                "doc": full_doc,  # full Entitlement Voucher document
             }
         )
+        if include_doc:
+            vouchers[-1]["doc"] = full_doc  # full Entitlement Voucher document
         if is_goods and v.item:
             goods_item_codes.add(v.item)
         if is_goods and v.bom:
@@ -325,25 +344,119 @@ def _agent_stock(warehouses, voucher_item_codes=()):
     return agent_stock
 
 
-def build_pull_payload(cursors=None):
+def _ledger_transactions(user, cursor, cutoff):
+    """This user's POS Sync Ledger rows changed since the cursor (or within the
+    history window on a full pull) — the outcome of every transaction they
+    pushed, including an admin's later Retry / Force post / Reject."""
+    filters = {"user": user, "kind": ["in", TRANSACTION_KINDS]}
+    filters["modified"] = [">", get_datetime(cursor)] if cursor else [">=", cutoff]
+    rows = frappe.get_all(
+        "POS Sync Ledger",
+        filters=filters,
+        fields=[
+            "name", "kind", "status", "error", "resolution", "resolution_note",
+            "resolved_by", "resolved_at", "reference_name", "related",
+            "entitlement_voucher", "warehouse", "project", "amount", "qty",
+            "device_created_at", "pos_opening_entry", "payload", "modified",
+        ],
+        order_by="modified asc",
+    )
+    out = []
+    for r in rows:
+        related = json.loads(r.related) if r.related else {}
+        payload = json.loads(r.payload) if r.payload else {}
+        out.append(
+            {
+                "client_ref": r.name,
+                "kind": r.kind,
+                "status": LEDGER_TO_DEVICE_STATUS.get(r.status, "needs_review"),
+                "ledger_status": r.status,
+                "reason": r.error,
+                "resolution": r.resolution,
+                "resolution_note": r.resolution_note,
+                "resolved_by": r.resolved_by,
+                "resolved_at": str(r.resolved_at) if r.resolved_at else None,
+                "server_name": related.get("payment_entry")
+                or related.get("stock_entry")
+                or r.reference_name,
+                "related": related,
+                "voucher_no": r.entitlement_voucher,
+                "hamper": payload.get("hamper"),
+                "warehouse": r.warehouse,
+                "project": r.project,
+                "amount": r.amount,
+                "qty": r.qty,
+                "created_at": str(r.device_created_at) if r.device_created_at else None,
+                "pos_opening_entry": r.pos_opening_entry,
+            }
+        )
+    return out
+
+
+def _full_voucher_names(warehouses, cutoff):
+    """A full (cursorless) voucher set, bounded so the first pull doesn't grow
+    with every disbursement round: everything still usable, plus anything
+    touched within the history window (recent redemptions, expiries)."""
+    if not warehouses:
+        return set()
+    base = {"warehouse": ["in", warehouses], "docstatus": 1}
+    usable = frappe.get_all(
+        "Entitlement Voucher",
+        # NOT IN the spent states rather than IN the live ones: vouchers
+        # submitted before activate-on-submit still carry status "Draft".
+        filters={**base, "status": ["not in", ["Redeemed", "Expired", "Cancelled"]]},
+        or_filters=[["valid_to", "is", "not set"], ["valid_to", ">=", getdate(cutoff)]],
+        pluck="name",
+    )
+    recent = frappe.get_all(
+        "Entitlement Voucher",
+        filters={**base, "modified": [">=", cutoff]},
+        pluck="name",
+    )
+    return set(usable) | set(recent)
+
+
+def build_pull_payload(cursors=None, include_doc=True):
     """Build the delta-pull payload for the authenticated agent.
 
-    Every collection is returned in full (the agent's slice is tiny) and the
-    device upserts idempotently; cursors are echoed but not used to trim most
-    collections yet. Vouchers ARE delta-filtered to avoid re-sending unchanged
-    rows, plus any voucher touched by a redemption since the cursor.
+    Most collections are returned in full (the agent's slice is tiny) and the
+    device upserts idempotently. Vouchers are delta-filtered per warehouse:
+
+    - a warehouse the device already pulled for → vouchers modified since its
+      cursor, plus any voucher touched by a redemption or a ledger decision;
+    - a warehouse it has NOT pulled for (first pull, a different user on the
+      device, a user newly added to a POS profile) → the bounded full set
+      (usable + touched within ``history_days``). Without this, a voucher
+      created before the device's cursor would never reach it.
+
+    ``transactions`` carries this user's POS Sync Ledger rows back, so an
+    admin's decision on a parked transaction reconciles on the device.
 
     Args:
-        cursors: dict of collection → last-sync timestamp (optional).
+        cursors: dict of collection → last-sync timestamp (optional), plus
+            ``warehouses`` (the comma-joined set the device last pulled for).
+        include_doc: send each voucher's full document (the web POS needs it;
+            the mobile app doesn't).
 
     Returns:
         dict: assignments, vouchers, hampers, agent_stock, pos_profiles,
-        pos_settings, cursors.
+        beneficiaries, transactions, pos_settings, cursors.
     """
+    cursors = cursors or {}
     user = frappe.session.user
     employee = employee_for(user)
     stamp = now()
     settings = pos_settings()
+    cutoff = add_days(nowdate(), -max(1, int(settings.get("history_days") or 30)))
+
+    t_cursor = cursors.get("transactions")
+    transactions = _ledger_transactions(user, t_cursor, cutoff)
+
+    pos_profiles = agent_pos_profiles(user, employee)
+    # Filter data by the POS profile's warehouse(s) — NOT by user/employee.
+    warehouses = sorted({p["warehouse"] for p in pos_profiles if p["warehouse"]})
+    out_cursors = {k: stamp for k in COLLECTIONS}
+    out_cursors[WAREHOUSES_CURSOR] = ",".join(warehouses)
 
     empty = {
         "assignments": [],
@@ -353,13 +466,10 @@ def build_pull_payload(cursors=None):
         "agent_stock": [],
         "pos_profiles": [],
         "beneficiaries": [],
+        "transactions": transactions,
         "pos_settings": settings,
-        "cursors": {k: stamp for k in COLLECTIONS},
+        "cursors": out_cursors,
     }
-
-    pos_profiles = agent_pos_profiles(user, employee)
-    # Filter data by the POS profile's warehouse(s) — NOT by user/employee.
-    warehouses = sorted({p["warehouse"] for p in pos_profiles if p["warehouse"]})
     # If the user has no distribution-enabled profile/warehouse, return empty
     if not warehouses:
         return empty
@@ -367,34 +477,43 @@ def build_pull_payload(cursors=None):
     # ---- assignments (ADA) ----
     assignments, project_to_ada = _assignments(employee, cursors.get("assignments"))
 
-    # ---- which vouchers to return (DELTA) ----
-    # New/edited since the device's cursor, PLUS any voucher touched by a
-    # redemption since the cursor (a redemption changes redeemed_amount but does
-    # NOT bump the voucher's own `modified`). No cursor → full set (first pull).
+    # ---- which vouchers to return ----
     v_cursor = cursors.get("vouchers")
-    v_filters = {"warehouse": ["in", warehouses], "docstatus": 1}
-    if v_cursor:
-        v_filters["modified"] = [">", v_cursor]
-    voucher_names = set(
-        frappe.get_all("Entitlement Voucher", filters=v_filters, pluck="name")
-    )
-    if v_cursor:
+    # A device that never reported its warehouse set (older build, or first
+    # pull) is treated as knowing none of them — one bounded full pull heals a
+    # cursor inherited from a different user.
+    known = set(filter(None, (cursors.get(WAREHOUSES_CURSOR) or "").split(",")))
+    delta_wh = [w for w in warehouses if v_cursor and w in known]
+    full_wh = [w for w in warehouses if w not in delta_wh]
+
+    voucher_names = _full_voucher_names(full_wh, cutoff)
+    if delta_wh:
+        since = get_datetime(v_cursor)
+        voucher_names |= set(
+            frappe.get_all(
+                "Entitlement Voucher",
+                filters={"warehouse": ["in", delta_wh], "docstatus": 1, "modified": [">", since]},
+                pluck="name",
+            )
+        )
+        # A redemption changes redeemed totals on the voucher.
         for red_v in frappe.get_all(
             "Entitlement Redemption",
-            filters={
-                "warehouse": ["in", warehouses],
-                "docstatus": 1,
-                "modified": [">", v_cursor],
-            },
+            filters={"warehouse": ["in", delta_wh], "docstatus": 1, "modified": [">", since]},
             pluck="entitlement_voucher",
         ):
             if red_v:
                 voucher_names.add(red_v)
+    # A ledger decision (Force Posted / Rejected) changes what the device must
+    # show for the voucher — e.g. a rejected redemption gives its use back.
+    for t in transactions:
+        if t["voucher_no"]:
+            voucher_names.add(t["voucher_no"])
 
     # ---- redeemed totals + vouchers ----
     redeemed = _redeemed_totals(voucher_names, warehouses)
     vouchers, goods_item_codes, bom_names, party_names = _vouchers(
-        voucher_names, warehouses, redeemed, project_to_ada, settings
+        voucher_names, warehouses, redeemed, project_to_ada, settings, include_doc
     )
 
     # ---- hampers + agent stock ----
@@ -417,6 +536,7 @@ def build_pull_payload(cursors=None):
         "agent_stock": agent_stock,
         "pos_profiles": pos_profiles,
         "beneficiaries": _beneficiaries(party_names),
+        "transactions": transactions,
         "pos_settings": settings,
-        "cursors": {k: stamp for k in COLLECTIONS},
+        "cursors": out_cursors,
     }

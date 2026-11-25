@@ -23,6 +23,8 @@ FIELDS = {
     "show_hamper_contents": ("pos_show_hamper_contents", 1),
     "show_beneficiary_details": ("pos_show_beneficiary_details", 1),
     "require_close_out_photo": ("pos_require_close_out_photo", 0),
+    # How far back a full (cursorless) pull reaches — see sync_pull.
+    "history_days": ("pos_history_days", 30),
 }
 
 

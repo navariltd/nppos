@@ -23,7 +23,14 @@ COLLECTIONS = [
     "agentStock",
     "posProfiles",
     "beneficiaries",
+    # POS Sync Ledger rows for this user — how admin decisions reach the device.
+    "transactions",
 ]
+
+# Not a timestamp: the comma-joined warehouse set the device last pulled for.
+# A warehouse missing from it (user newly added to a profile, or a different
+# user on the device) gets its vouchers in full rather than as a delta.
+WAREHOUSES_CURSOR = "warehouses"
 
 
 def parse(value):
