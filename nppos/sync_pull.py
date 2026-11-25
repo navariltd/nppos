@@ -245,11 +245,19 @@ def _vouchers(voucher_names, warehouses, redeemed, project_to_ada, settings, inc
                 "party_type",
                 "party",
                 "image",
+                "agent",
             ],
         )
         if voucher_names
         else []
     )
+    # Who each voucher is assigned to (Employee → name + login). A warehouse is
+    # shared by every agent with a profile on it, so the device needs this to
+    # tell an agent "assigned to X — only they can redeem it".
+    agents = {}
+    for emp in {v.agent for v in voucher_rows if v.agent}:
+        row = frappe.db.get_value("Employee", emp, ["employee_name", "user_id"], as_dict=True)
+        agents[emp] = row or {}
     goods_item_codes = set()
     bom_names = set()
     party_names = set()
@@ -290,6 +298,10 @@ def _vouchers(voucher_names, warehouses, redeemed, project_to_ada, settings, inc
                 "max_uses": max_uses,
                 "project": v.project or "",
                 "warehouse": v.warehouse or "",
+                # Assigned agent (Employee); null = any agent on this warehouse.
+                "agent_id": v.agent or None,
+                "agent_name": (agents.get(v.agent) or {}).get("employee_name") or None,
+                "agent_user": (agents.get(v.agent) or {}).get("user_id") or None,
                 "assignment_id": project_to_ada.get(v.project),
                 "image": v.image or None,
             }

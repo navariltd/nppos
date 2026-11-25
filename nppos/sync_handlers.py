@@ -11,8 +11,10 @@ from frappe.utils import nowdate
 
 from .sync_utils import (
     accepted,
+    agent_pos_profiles,
     default_company,
     default_mode_of_payment,
+    employee_for,
     existing,
     rejected,
     server_dt,
@@ -217,6 +219,21 @@ def _redeem_voucher(client_ref, payload, entitlement_type):
 
     voucher_no = payload["voucherNo"]  # == Entitlement Voucher name
     ev = frappe.get_doc("Entitlement Voucher", voucher_no)
+
+    # A voucher assigned to an agent is theirs alone — another agent working the
+    # same warehouse must not redeem it (the device refuses too; this is the
+    # server half, for an outdated device). Unassigned vouchers stay open to
+    # any agent on the warehouse. An admin's Force post overrides it.
+    if ev.agent and not frappe.flags.get("nppos_force_post"):
+        me = employee_for(frappe.session.user)
+        if me != ev.agent:
+            frappe.throw(
+                _("Entitlement Voucher {0} is assigned to {1}; only they can redeem it.").format(
+                    voucher_no,
+                    frappe.db.get_value("Employee", ev.agent, "employee_name") or ev.agent,
+                ),
+                title=_("Assigned To Another Agent"),
+            )
 
     red = frappe.new_doc("Entitlement Redemption")
     red.entitlement_voucher = voucher_no
