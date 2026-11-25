@@ -156,11 +156,17 @@ def _beneficiaries(party_names):
 
 
 def _assignments(employee, cursor):
-    """Delta of the agent-scoped ADA assignments.
+    """The agent-scoped ADA assignments — ALWAYS the full set.
 
-    Reads the FULL set to build the project→ADA map (voucher.assignment_id
-    resolution needs every ADA), but only returns the delta so unchanged
-    assignments aren't re-sent every pull.
+    Every voucher in the pull carries ``assignment_id`` from the project→ADA map,
+    which is built from all of the agent's ADAs, and on the device that column
+    is a foreign key to ``assignments``. Returning only the delta broke that: a
+    voucher sent for the first time (a full warehouse set, a ledger-referenced
+    voucher) could name an ADA modified before the cursor that the device never
+    received, and the deferred FK check then failed the whole pull at COMMIT
+    ("Failed query: commit"). An agent has a handful of ADAs, so the full set is
+    cheap — the same reasoning as agent_stock. ``cursor`` is kept for the
+    signature only.
     """
     adas_all = []
     if frappe.db.exists("DocType", "Agent Disbursement Assignment"):
@@ -176,11 +182,7 @@ def _assignments(employee, cursor):
                 "modified",
             ],
         )
-    if cursor:
-        cutoff = get_datetime(cursor)
-        adas = [a for a in adas_all if a.modified and get_datetime(a.modified) > cutoff]
-    else:
-        adas = adas_all
+    adas = adas_all
     return [
         {
             "id": a.name,
