@@ -116,9 +116,25 @@
    "open_in_new_tab": 0,
    "show_arrow": 0,
    "type": "Link"
+  },
+  {
+   "added": 0,
+   "child": 1,
+   "collapsible": 1,
+   "hidden": 0,
+   "icon": "list-checks",
+   "indent": 0,
+   "is_default_module": 0,
+   "keep_closed": 0,
+   "label": "POS Sync Ledger",
+   "link_to": "POS Sync Ledger",
+   "link_type": "DocType",
+   "open_in_new_tab": 0,
+   "show_arrow": 0,
+   "type": "Link"
   }
  ],
- "modified": "2026-10-21 11:28:46.513380",
+ "modified": "2026-11-25 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "NPPOS",
  "name": "NPPOS",
