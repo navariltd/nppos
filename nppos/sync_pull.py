@@ -408,18 +408,20 @@ def _ledger_transactions(user, cursor, cutoff):
 
 
 def _full_voucher_names(warehouses, cutoff):
-    """A full (cursorless) voucher set, bounded so the first pull doesn't grow
-    with every disbursement round: everything still usable, plus anything
-    touched within the history window (recent redemptions, expiries)."""
+    """A full (cursorless) voucher set: every voucher not yet redeemed —
+    INCLUDING expired ones, however old, so an agent who scans an expired
+    voucher is told "expired on …" instead of "not found" — plus anything
+    touched within the history window (recent redemptions). Fully redeemed
+    and cancelled vouchers outside the window are what keeps this bounded."""
     if not warehouses:
         return set()
     base = {"warehouse": ["in", warehouses], "docstatus": 1}
-    usable = frappe.get_all(
+    unredeemed = frappe.get_all(
         "Entitlement Voucher",
         # NOT IN the spent states rather than IN the live ones: vouchers
         # submitted before activate-on-submit still carry status "Draft".
-        filters={**base, "status": ["not in", ["Redeemed", "Expired", "Cancelled"]]},
-        or_filters=[["valid_to", "is", "not set"], ["valid_to", ">=", getdate(cutoff)]],
+        # "Expired" is NOT excluded — expired vouchers are sent on purpose.
+        filters={**base, "status": ["not in", ["Redeemed", "Cancelled"]]},
         pluck="name",
     )
     recent = frappe.get_all(
@@ -427,7 +429,7 @@ def _full_voucher_names(warehouses, cutoff):
         filters={**base, "modified": [">=", cutoff]},
         pluck="name",
     )
-    return set(usable) | set(recent)
+    return set(unredeemed) | set(recent)
 
 
 def build_pull_payload(cursors=None, include_doc=True):
