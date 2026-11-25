@@ -108,6 +108,17 @@ def push_pos_opening(client_ref, created_at, payload):
         return accepted(already)
 
     profile_name = payload["posProfile"]
+    # Only a profile this user is assigned to — the exact set the device is
+    # given at login/pull (agent_pos_profiles: distribution-enabled, not
+    # disabled, and the user on its applicable-users table when it has one).
+    # ERPNext's own checks don't cover this, so a profile left on a shared
+    # device by another user could otherwise be opened.
+    user = frappe.session.user
+    if profile_name not in {p["id"] for p in agent_pos_profiles(user, employee_for(user))}:
+        frappe.throw(
+            _("You are not assigned to POS Profile {0}.").format(profile_name),
+            title=_("POS Profile Not Assigned"),
+        )
     pos_profile = frappe.get_doc("POS Profile", profile_name)
     _close_stale_openings(profile_name, frappe.session.user)
     doc = frappe.new_doc("POS Opening Entry")
