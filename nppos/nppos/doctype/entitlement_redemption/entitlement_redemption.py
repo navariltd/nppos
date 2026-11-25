@@ -40,10 +40,17 @@ class EntitlementRedemption(Document):
 		if not self.entitlement_voucher:
 			return
 
-		voucher_docstatus, voucher_status, voucher_qty, voucher_amount = frappe.db.get_value(
+		(
+			voucher_docstatus,
+			voucher_status,
+			voucher_qty,
+			voucher_amount,
+			valid_from,
+			valid_to,
+		) = frappe.db.get_value(
 			"Entitlement Voucher",
 			self.entitlement_voucher,
-			["docstatus", "status", "qty", "amount"],
+			["docstatus", "status", "qty", "amount", "valid_from", "valid_to"],
 		)
 
 		if voucher_docstatus != 1:
@@ -51,8 +58,26 @@ class EntitlementRedemption(Document):
 				f"Entitlement Voucher {self.entitlement_voucher} must be submitted before redemption."
 			)
 
-		if voucher_status in ["Redeemed", "Expired", "Cancelled"]:
+		# An admin force-posting a mobile transaction from the POS Sync Ledger
+		# (nppos.sync_ledger) overrides the VOUCHER rules below — status, use
+		# limit, validity window — and nothing else: accounting and stock checks
+		# downstream still apply.
+		force = bool(frappe.flags.get("nppos_force_post"))
+
+		if not force and voucher_status in ["Redeemed", "Expired", "Cancelled"]:
 			frappe.throw(f"Entitlement Voucher {self.entitlement_voucher} is already {voucher_status}.")
+
+		# Validity is judged on the day the redemption HAPPENED — for an offline
+		# device that is when the agent recorded it, not when it synced.
+		on = frappe.utils.getdate(
+			frappe.flags.get("nppos_transaction_date") or self.posting_date or frappe.utils.nowdate()
+		)
+		if not force and valid_from and on < frappe.utils.getdate(valid_from):
+			frappe.throw(
+				f"Entitlement Voucher {self.entitlement_voucher} is not valid until {valid_from}."
+			)
+		if not force and valid_to and on > frappe.utils.getdate(valid_to):
+			frappe.throw(f"Entitlement Voucher {self.entitlement_voucher} expired on {valid_to}.")
 
 		redemptions = frappe.get_all(
 			"Entitlement Redemption",
@@ -67,7 +92,7 @@ class EntitlementRedemption(Document):
 		max_uses = max_uses_for(self.entitlement_type)
 
 		uses = len(redemptions) + 1
-		if uses > max_uses:
+		if not force and uses > max_uses:
 			frappe.throw(
 				f"Entitlement Voucher {self.entitlement_voucher} has reached its {max_uses}-use limit."
 			)

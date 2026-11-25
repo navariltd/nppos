@@ -11,10 +11,15 @@ Design notes:
     the existing document. POS Opening/Closing Entry need no field: the shift is
     its own key (one cashier + profile + start time → one opening; one opening →
     one closing). See sync_handlers for both paths.
-  * A push returns exactly one of {"status": "accepted", ...} or
-    {"status": "rejected", "reason": ...} (both HTTP 200). Business refusals
-    become "rejected"; transient/unexpected errors bubble as 5xx so the device
-    backs off and retries.
+  * Every push is recorded in the POS Sync Ledger (``sync_ledger``) BEFORE it
+    is attempted, and the ledger row — keyed by client_ref — is the idempotency
+    check for every kind. A push answers (HTTP 200) with one of:
+      {"status": "accepted", server_name, related, ledger}
+      {"status": "needs_review", reason, ledger}  — any failure, parked in the
+          desk for an admin to Retry / Force post / Reject
+      {"status": "rejected", reason, ledger}      — an admin rejected it (final)
+    Only transient DB failures (deadlock, lock timeout) bubble as 5xx so the
+    device backs off and retries.
   * Only voucher flows exist: cash_payment and goods_issue are ALWAYS
     Entitlement Redemptions. There is no beneficiary/DO/project pull — the agent
     works vouchers, grouped by the agent-scoped ADA (assignments).
@@ -27,7 +32,7 @@ holds the shared helpers.
 import frappe
 from frappe import _
 
-from .sync_handlers import HANDLERS
+from . import sync_ledger
 from .sync_pull import build_pull_payload
 from .sync_utils import (
     ADMIN_ROLES,
@@ -124,26 +129,12 @@ def sync_push(client_ref=None, created_at=None, payload=None):
         payload: dict/JSON-string describing the transaction (`kind` dispatches).
 
     Returns:
-        dict: {"status": "accepted", ...} or {"status": "rejected", ...}.
+        dict: {"status": "accepted" | "needs_review" | "rejected", ...} — see
+        the module docstring.
 
     Raises:
-        frappe.ValidationError: unknown kind or transactional failure rolled back.
+        frappe.ValidationError: no client_ref (nothing to key the ledger on).
     """
     if not client_ref:
         frappe.throw(_("client_ref is required."))
-    payload = parse(payload)
-    kind = payload.get("kind")
-
-    handler = HANDLERS.get(kind)
-    if not handler:
-        frappe.throw(_("Unknown payload kind: {0}").format(kind))
-
-    # Business refusals surface as ValidationError/MandatoryError → "rejected"
-    # (HTTP 200; the device parks the row for admin review). Anything else
-    # bubbles as 5xx so the device backs off and retries.
-    frappe.db.savepoint("push")
-    try:
-        return handler(client_ref, created_at, payload)
-    except (frappe.ValidationError, frappe.MandatoryError) as e:
-        frappe.db.rollback(save_point="push")
-        return {"status": "rejected", "reason": str(e) or _("Rejected by the server.")}
+    return sync_ledger.push(client_ref, created_at, parse(payload))
