@@ -22,19 +22,35 @@ from .sync_utils import (
 def _close_stale_openings(pos_profile, user):
     """ERPNext refuses a new POS Opening Entry while one is still Open for the
     same profile OR user (POSOpeningEntry.check_open_pos_exists /
-    check_user_already_assigned). An agent can't hold two sessions at once, so an
-    Open entry here is an orphan from a previous run (e.g. the device wiped its
-    local session before the close synced). We CLOSE those orphans with a proper
-    POS Closing Entry (preserving the audit trail) so the new opening can submit;
-    cancelling is only a last-ditch fallback."""
-    orphans = set()
-    for f in (
-        {"pos_profile": pos_profile, "status": "Open"},
-        {"user": user, "status": "Open"},
+    check_user_already_assigned).
+
+    Only THIS user's Open entries are orphans we may close: an agent can't hold
+    two sessions at once, so one still Open is left over from a previous run
+    (e.g. the device wiped its local session before the close synced). We CLOSE
+    those with a proper POS Closing Entry (preserving the audit trail) so the new
+    opening can submit; cancelling is only a last-ditch fallback.
+
+    Another user's Open entry on the same profile is THEIR live shift and is
+    never touched — the opening is refused instead, naming who holds it."""
+    for name in frappe.get_all(
+        "POS Opening Entry", filters={"user": user, "status": "Open"}, pluck="name"
     ):
-        orphans.update(frappe.get_all("POS Opening Entry", filters=f, pluck="name"))
-    for name in orphans:
         _auto_close_orphan(name)
+
+    held = frappe.db.get_value(
+        "POS Opening Entry",
+        {"pos_profile": pos_profile, "status": "Open", "user": ["!=", user]},
+        ["name", "user"],
+        as_dict=True,
+    )
+    if held:
+        frappe.throw(
+            _(
+                "POS Profile {0} already has an open session by {1} ({2}). "
+                "They must close it before another session can open on this profile."
+            ).format(pos_profile, held.user, held.name),
+            title=_("POS Profile In Use"),
+        )
 
 
 def _auto_close_orphan(opening_name):

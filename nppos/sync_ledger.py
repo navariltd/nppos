@@ -253,10 +253,17 @@ def _restore(caller):
 
 
 def _park(ledger, reason, error_type, traceback=None):
-    ledger.status = "Needs Review"
     ledger.error = reason
     ledger.error_type = error_type
     ledger.traceback = traceback
+    if ledger.kind == "pos_opening":
+        # Opening is online-only and immediate: on refusal the device rolls the
+        # shift back on the spot and the agent opens a new one. Nothing is left
+        # to resolve — a later Retry would only create an orphan Opening Entry —
+        # so it is recorded as settled, with the reason, not queued for review.
+        ledger.status = "Rejected"
+    else:
+        ledger.status = "Needs Review"
     _save(ledger)
     return response(ledger)
 

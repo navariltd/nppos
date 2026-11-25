@@ -31,7 +31,12 @@ function set_intro(frm) {
 			__("Received but not posted yet — the device retries automatically after a temporary server error."),
 			"yellow",
 		],
-		Rejected: [__("Rejected by {0}. Nothing was posted.", [frm.doc.resolved_by || __("an admin")]), "red"],
+		Rejected: [
+			frm.doc.resolved_by
+				? __("Rejected by {0}. Nothing was posted.", [frm.doc.resolved_by])
+				: __("Refused when the device tried to open the shift — the device rolled it back. Nothing was posted and nothing needs resolving."),
+			"red",
+		],
 		"Force Posted": [__("Force posted by {0}, overriding the voucher rules.", [frm.doc.resolved_by]), "blue"],
 	};
 	const intro = intros[frm.doc.status];
