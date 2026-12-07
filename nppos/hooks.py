@@ -26,7 +26,8 @@ add_to_apps_screen = [
 
 # include js, css files in header of desk.html
 # app_include_css = "/assets/nppos/css/nppos.css"
-# app_include_js = "/assets/nppos/js/nppos.js"
+app_include_js = ["/assets/nppos/js/branding_fallback.js"]
+boot_session = "nppos.branding.apply_branding_to_boot"
 
 # include js, css files in header of web template
 # web_include_css = "/assets/nppos/css/nppos.css"
